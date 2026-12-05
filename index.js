@@ -64,6 +64,7 @@ async function run() {
         const userCollection = database.collection('users');
         const paymentCollection = database.collection('payments');
         const ridersCollection = database.collection('riders');
+        const trackingCollection =database.collection('trackings')
 
         // --- AUTH & ROLE MIDDLEWARES ---
         const verifyFBToken = async (req, res, next) => {
@@ -99,6 +100,17 @@ async function run() {
                 res.status(500).send({ message: 'Authorization check failed' });
             }
         };
+
+        const logtracking =async(trackingId,status)=>{
+            const log ={
+                trackingId,
+                status,
+                details:status.split('-').join(" "),
+                createdAt:new Date()
+            }
+            const result = await trackingCollection.insertOne(log)
+            return result
+        }
 
         // ================= USERS API =================
         app.get('/users/:email/role', async (req, res) => {
@@ -383,6 +395,7 @@ async function run() {
                 }
 
                 const result = await parcelCollection.updateOne(query, updatedDoc);
+                logtracking(trackingId,deliveryStatus)
                 res.send(result);
             } catch (error) {
                 console.error('Update Parcel Status Error:', error);
@@ -393,7 +406,7 @@ async function run() {
         app.patch('/parcels/:id', async (req, res) => {
             try {
                 const { id } = req.params;
-                const { riderId, riderName, riderEmail, riderPhone } = req.body;
+                const { riderId, riderName, riderEmail, riderPhone ,trackingId} = req.body;
 
                 if (!ObjectId.isValid(id)) {
                     return res.status(400).send({ error: 'Invalid Parcel ID format' });
@@ -410,6 +423,7 @@ async function run() {
                 };
 
                 await parcelCollection.updateOne({ _id: new ObjectId(id) }, updatedDoc);
+                logtracking(trackingId, 'rider_assigned' )
 
                 let riderResult = { acknowledged: true };
                 if (riderId && ObjectId.isValid(riderId)) {
@@ -549,17 +563,19 @@ async function run() {
                     parcelName: session.metadata?.parcelName,
                     transectionId: transactionId,
                     paymentStatus: session.payment_status,
+                    trackingId:trackingId,
                     paidAt: new Date(),
                     trackingId,
                 };
 
                 const resultPayment = await paymentCollection.insertOne(payment);
+                logtracking(trackingId, 'pending-pickup' )
 
                 return res.send({
                     success: true,
                     modifyParcel: result,
                     paymentInfo: resultPayment,
-                    trackingId,
+                    trackingId:trackingId,
                     transectionId: transactionId,
                 });
             } catch (error) {
@@ -567,6 +583,14 @@ async function run() {
                 res.status(500).send({ error: error.message });
             }
         });
+        // trackings
+        app.get('/trackings/:trackingId/logs', async(req,res)=>{
+            const trackingId = req.params.trackingId;
+            const query ={trackingId};
+            const result = await trackingCollection.find(query).toArray();
+            res.send(result)
+        })
+
 
         // ================= PAYMENT HISTORY API =================
         app.get('/payments', verifyFBToken, async (req, res) => {

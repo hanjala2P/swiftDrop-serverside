@@ -64,7 +64,7 @@ async function run() {
         const userCollection = database.collection('users');
         const paymentCollection = database.collection('payments');
         const ridersCollection = database.collection('riders');
-        const trackingCollection =database.collection('trackings')
+        const trackingCollection = database.collection('trackings');
 
         // --- AUTH & ROLE MIDDLEWARES ---
         const verifyFBToken = async (req, res, next) => {
@@ -101,16 +101,17 @@ async function run() {
             }
         };
 
-        const logtracking =async(trackingId,status)=>{
-            const log ={
+        const logtracking = async (trackingId, status) => {
+            if (!trackingId || !status) return null;
+
+            const log = {
                 trackingId,
                 status,
-                details:status.split('-').join(" "),
-                createdAt:new Date()
-            }
-            const result = await trackingCollection.insertOne(log)
-            return result
-        }
+                details: status.split('-').join(' ').split('_').join(' '),
+                createdAt: new Date(),
+            };
+            return await trackingCollection.insertOne(log);
+        };
 
         // ================= USERS API =================
         app.get('/users/:email/role', async (req, res) => {
@@ -223,6 +224,7 @@ async function run() {
                 if (district) {
                     query.district = district;
                 }
+
                 const activeWorkStatus = workStatus || workingStatus;
                 if (activeWorkStatus) {
                     query.workStatus = activeWorkStatus;
@@ -340,12 +342,16 @@ async function run() {
 
         app.post('/parcels', async (req, res) => {
             try {
+                const trackingId = generateTrackingId();
                 const parcel = {
                     ...req.body,
+                    trackingId,
                     createdAt: new Date(),
                 };
+
+                await logtracking(trackingId, 'parcel_created');
                 const result = await parcelCollection.insertOne(parcel);
-                res.send(result);
+                res.send({ ...result, trackingId });
             } catch (error) {
                 console.error('Insert Parcel Error:', error);
                 res.status(500).send({ error: 'Failed to insert parcel' });
@@ -370,7 +376,7 @@ async function run() {
         app.patch('/parcels/:id/status', async (req, res) => {
             try {
                 const { id } = req.params;
-                const { deliveryStatus, riderId } = req.body;
+                const { deliveryStatus, riderId, trackingId: bodyTrackingId } = req.body;
 
                 if (!ObjectId.isValid(id)) {
                     return res.status(400).send({ error: 'Invalid Parcel ID format' });
@@ -381,6 +387,11 @@ async function run() {
                 }
 
                 const query = { _id: new ObjectId(id) };
+                const existingParcel = await parcelCollection.findOne(query);
+                if (!existingParcel) {
+                    return res.status(404).send({ error: 'Parcel not found' });
+                }
+
                 const updatedDoc = {
                     $set: {
                         deliveryStatus,
@@ -395,7 +406,12 @@ async function run() {
                 }
 
                 const result = await parcelCollection.updateOne(query, updatedDoc);
-                logtracking(trackingId,deliveryStatus)
+                const activeTrackingId = existingParcel.trackingId || bodyTrackingId;
+
+                if (activeTrackingId) {
+                    await logtracking(activeTrackingId, deliveryStatus);
+                }
+
                 res.send(result);
             } catch (error) {
                 console.error('Update Parcel Status Error:', error);
@@ -406,10 +422,16 @@ async function run() {
         app.patch('/parcels/:id', async (req, res) => {
             try {
                 const { id } = req.params;
-                const { riderId, riderName, riderEmail, riderPhone ,trackingId} = req.body;
+                const { riderId, riderName, riderEmail, riderPhone, trackingId: bodyTrackingId } = req.body;
 
                 if (!ObjectId.isValid(id)) {
                     return res.status(400).send({ error: 'Invalid Parcel ID format' });
+                }
+
+                const parcelQuery = { _id: new ObjectId(id) };
+                const existingParcel = await parcelCollection.findOne(parcelQuery);
+                if (!existingParcel) {
+                    return res.status(404).send({ error: 'Parcel not found' });
                 }
 
                 const updatedDoc = {
@@ -422,8 +444,12 @@ async function run() {
                     },
                 };
 
-                await parcelCollection.updateOne({ _id: new ObjectId(id) }, updatedDoc);
-                logtracking(trackingId, 'rider_assigned' )
+                await parcelCollection.updateOne(parcelQuery, updatedDoc);
+
+                const activeTrackingId = existingParcel.trackingId || bodyTrackingId;
+                if (activeTrackingId) {
+                    await logtracking(activeTrackingId, 'rider_assigned');
+                }
 
                 let riderResult = { acknowledged: true };
                 if (riderId && ObjectId.isValid(riderId)) {
@@ -450,7 +476,7 @@ async function run() {
                     return res.status(400).send({ error: 'Invalid payment amount' });
                 }
 
-                // Stripe requiresCheckout Session total to convert to at least ~$0.50 USD
+                // Stripe Checkout Session total requires converting to at least ~$0.50 USD
                 const minimumBdtForStripe = 100;
                 const chargeableBdt = Math.max(rawCost, minimumBdtForStripe);
                 const unitAmount = Math.round(chargeableBdt * 100);
@@ -471,6 +497,7 @@ async function run() {
                     mode: 'payment',
                     metadata: {
                         parcelId: paymentInfo.parcelId,
+                        trackingId: paymentInfo.trackingId || '',
                         parcelName: paymentInfo.parcelName || 'Parcel Delivery',
                         originalCost: String(rawCost),
                     },
@@ -537,13 +564,12 @@ async function run() {
                     });
                 }
 
-                const trackingId = generateTrackingId();
+                const trackingId = session.metadata?.trackingId || existingParcel?.trackingId || null;
 
                 const result = await parcelCollection.updateOne(parcelQuery, {
                     $set: {
                         paymentStatus: 'paid',
-                        deliveryStatus: 'pending-pickup',
-                        trackingId,
+                        deliveryStatus: 'parcel_paid',
                     },
                 });
 
@@ -563,19 +589,21 @@ async function run() {
                     parcelName: session.metadata?.parcelName,
                     transectionId: transactionId,
                     paymentStatus: session.payment_status,
-                    trackingId:trackingId,
-                    paidAt: new Date(),
                     trackingId,
+                    paidAt: new Date(),
                 };
 
                 const resultPayment = await paymentCollection.insertOne(payment);
-                logtracking(trackingId, 'pending-pickup' )
+
+                if (trackingId) {
+                    await logtracking(trackingId, 'parcel_paid');
+                }
 
                 return res.send({
                     success: true,
                     modifyParcel: result,
                     paymentInfo: resultPayment,
-                    trackingId:trackingId,
+                    trackingId,
                     transectionId: transactionId,
                 });
             } catch (error) {
@@ -583,14 +611,21 @@ async function run() {
                 res.status(500).send({ error: error.message });
             }
         });
-        // trackings
-        app.get('/trackings/:trackingId/logs', async(req,res)=>{
-            const trackingId = req.params.trackingId;
-            const query ={trackingId};
-            const result = await trackingCollection.find(query).toArray();
-            res.send(result)
-        })
 
+        // ================= TRACKINGS API =================
+        app.get('/trackings/:trackingId/logs', async (req, res) => {
+            try {
+                const trackingId = req.params.trackingId;
+                const result = await trackingCollection
+                    .find({ trackingId })
+                    .sort({ createdAt: 1 })
+                    .toArray();
+                res.send(result);
+            } catch (error) {
+                console.error('Fetch Tracking Logs Error:', error);
+                res.status(500).send({ error: 'Failed to fetch tracking logs' });
+            }
+        });
 
         // ================= PAYMENT HISTORY API =================
         app.get('/payments', verifyFBToken, async (req, res) => {

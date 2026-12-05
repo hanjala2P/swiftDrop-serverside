@@ -307,13 +307,14 @@ async function run() {
                     query.riderEmail = riderEmail;
                 }
 
-                if (deliveryStatus === 'parcel_delivered') {
-                    query.deliveryStatus = 'parcel_delivered';
-                } else if (deliveryStatus) {
-                    query.deliveryStatus = { $nin: ['parcel_delivered'] };
+                if (deliveryStatus) {
+                    query.deliveryStatus = deliveryStatus;
                 }
 
-                const result = await parcelCollection.find(query).toArray();
+                const result = await parcelCollection
+                    .find(query)
+                    .sort({ createdAt: -1 })
+                    .toArray();
                 res.send(result);
             } catch (error) {
                 console.error('Fetch Rider Parcels Error:', error);
@@ -345,6 +346,7 @@ async function run() {
                 const trackingId = generateTrackingId();
                 const parcel = {
                     ...req.body,
+                    deliveryStatus: req.body.deliveryStatus || 'pending-pickup',
                     trackingId,
                     createdAt: new Date(),
                 };
@@ -422,10 +424,20 @@ async function run() {
         app.patch('/parcels/:id', async (req, res) => {
             try {
                 const { id } = req.params;
-                const { riderId, riderName, riderEmail, riderPhone, trackingId: bodyTrackingId } = req.body;
+                const {
+                    riderId,
+                    riderName,
+                    riderEmail,
+                    riderPhone,
+                    trackingId: bodyTrackingId,
+                } = req.body;
 
                 if (!ObjectId.isValid(id)) {
                     return res.status(400).send({ error: 'Invalid Parcel ID format' });
+                }
+
+                if (!riderId || !ObjectId.isValid(riderId)) {
+                    return res.status(400).send({ error: 'Valid Rider ID is required' });
                 }
 
                 const parcelQuery = { _id: new ObjectId(id) };
@@ -438,28 +450,28 @@ async function run() {
                     $set: {
                         deliveryStatus: 'rider_assigned',
                         riderId,
-                        riderEmail,
-                        riderName,
-                        riderPhone,
+                        riderEmail: riderEmail || '',
+                        riderName: riderName || '',
+                        riderPhone: riderPhone || '',
                     },
                 };
 
-                await parcelCollection.updateOne(parcelQuery, updatedDoc);
+                const parcelUpdateResult = await parcelCollection.updateOne(parcelQuery, updatedDoc);
 
                 const activeTrackingId = existingParcel.trackingId || bodyTrackingId;
                 if (activeTrackingId) {
                     await logtracking(activeTrackingId, 'rider_assigned');
                 }
 
-                let riderResult = { acknowledged: true };
-                if (riderId && ObjectId.isValid(riderId)) {
-                    riderResult = await ridersCollection.updateOne(
-                        { _id: new ObjectId(riderId) },
-                        { $set: { workStatus: 'in_delivery' } }
-                    );
-                }
+                const riderResult = await ridersCollection.updateOne(
+                    { _id: new ObjectId(riderId) },
+                    { $set: { workStatus: 'in_delivery' } }
+                );
 
-                res.send({ modifiedCount: 1, ...riderResult });
+                res.send({
+                    modifiedCount: parcelUpdateResult.modifiedCount,
+                    riderModifiedCount: riderResult.modifiedCount,
+                });
             } catch (error) {
                 console.error('Assign Rider Error:', error);
                 res.status(500).send({ error: 'Failed to assign rider' });
@@ -564,7 +576,8 @@ async function run() {
                     });
                 }
 
-                const trackingId = session.metadata?.trackingId || existingParcel?.trackingId || null;
+                const trackingId =
+                    session.metadata?.trackingId || existingParcel?.trackingId || null;
 
                 const result = await parcelCollection.updateOne(parcelQuery, {
                     $set: {
